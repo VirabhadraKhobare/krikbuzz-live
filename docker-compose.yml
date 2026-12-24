@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    # Credentials come from .env (same DATABASE_URL user/password).
+    # Never hardcode passwords here — this file IS committed to git.
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-krikbuzz}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in apps/api/.env or root .env}
+      POSTGRES_DB: ${POSTGRES_DB:-krikbuzz}
+    ports: ["5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U krikbuzz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+volumes:
+  pgdata:

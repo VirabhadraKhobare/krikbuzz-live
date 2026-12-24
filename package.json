@@ -1,0 +1,20 @@
+{
+  "name": "krikbuzz-live",
+  "private": true,
+  "version": "1.0.0",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n api,web -c blue,green \"npm:dev:api\" \"npm:dev:web\"",
+    "dev:api": "npm --workspace @krikbuzz/api run dev",
+    "dev:web": "npm --workspace @krikbuzz/web run dev",
+    "build": "npm run build --workspace @krikbuzz/api && npm run build --workspace @krikbuzz/web",
+    "test": "npm run test --workspace @krikbuzz/api"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2",
+    "typescript": "^5.7.3"
+  }
+}

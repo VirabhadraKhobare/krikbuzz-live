@@ -1,0 +1,55 @@
+# ===== Dependencies =====
+node_modules/
+
+# ===== Build outputs =====
+.next/
+dist/
+build/
+out/
+*.tsbuildinfo
+next-env.d.ts
+
+# ===== Secrets & environment (NEVER commit) =====
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cert
+secrets/
+
+# ===== Logs =====
+*.log
+logs/
+npm-debug.log*
+yarn-error.log*
+
+# ===== Test & coverage =====
+coverage/
+.nyc_output/
+
+# ===== OS junk =====
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ===== Editors =====
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# ===== Docker (runtime data, not compose files) =====
+docker-volumes/
+
+# ===== Prisma =====
+prisma/migrations/dev/
+prisma/*.db
+
+# ===== Misc =====
+*.bak
+*.tmp
+~$*
