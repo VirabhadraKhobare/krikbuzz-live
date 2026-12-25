@@ -166,6 +166,12 @@ app.post(
 );
 
 app.get(
+  "/api/auth/me",
+  auth,
+  (req: Authed, res) => res.json({ user: req.user }),
+);
+
+app.get(
   "/api/matches",
   asyncRoute(async (req, res) => {
     // Non-blocking background sync so page loads stay instant
