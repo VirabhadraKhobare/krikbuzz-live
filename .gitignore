@@ -53,3 +53,7 @@ prisma/*.db
 *.bak
 *.tmp
 ~$*
+
+# ==== Environment files for apps =====
+apps/api/.env
+apps/web/.env
