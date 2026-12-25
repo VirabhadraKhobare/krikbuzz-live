@@ -71,22 +71,69 @@ export default function MatchCenter() {
     load();
   }, [load]);
 
-  // Live polling loop for balls + scoreboard refresh.
+  // Realtime WebSocket: every ball is fanned out within 1s. On (re)connect we
+  // send ?since=<lastSeq> and the server replays every missed ball in order
+  // before the live ones — so a fan who drops off never misses a delivery.
+  // A slow HTTP poll stays as a safety net for the scoreboard aggregates.
+  useEffect(() => {
+    let ws: WebSocket | null = null;
+    let retry: ReturnType<typeof setTimeout> | null = null;
+    let closed = false;
+
+    const connect = () => {
+      if (closed) return;
+      const url = `${API.replace(/^http/, "ws")}/ws?matchId=${encodeURIComponent(
+        id,
+      )}&since=${lastSeq.current}`;
+      ws = new WebSocket(url);
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "ball" && msg.ball) {
+            lastSeq.current = Math.max(lastSeq.current, msg.seq ?? msg.ball.seq);
+            setBalls((old) =>
+              old.some((b) => b.seq === msg.ball.seq)
+                ? old
+                : [...old, msg.ball].sort((a, b) => a.seq - b.seq),
+            );
+            // Refresh aggregates (CRR/RRR, summaries) right after each ball.
+            fetchJSON(`/api/matches/${id}`).then((j: MatchDetailDTO) =>
+              setDetail(j),
+            ).catch(() => {});
+          } else if (msg.type === "chat" && msg.message) {
+            setChat((old) =>
+              old.some((mm) => mm.id === msg.message.id)
+                ? old
+                : [...old, msg.message].slice(-50),
+            );
+          } else if (msg.type === "commentary" && msg.commentary) {
+            // Commentary arrives async after the ball; refetch is cheap.
+            fetchJSON(`/api/matches/${id}`).then((j: MatchDetailDTO) =>
+              setDetail(j),
+            ).catch(() => {});
+          }
+        } catch {}
+      };
+      ws.onclose = () => {
+        if (!closed) retry = setTimeout(connect, 1500);
+      };
+    };
+    connect();
+    return () => {
+      closed = true;
+      if (retry) clearTimeout(retry);
+      ws?.close();
+    };
+  }, [id]);
+
+  // Periodic scoreboard refresh as a fallback (also covers commentary text).
   useEffect(() => {
     if (!detail || detail.match.status === "COMPLETED") return;
-    const iv = setInterval(async () => {
-      try {
-        const b = await fetchJSON(
-          `/api/matches/${id}/balls?since=${lastSeq.current}`,
-        );
-        if (b.balls.length) {
-          setBalls((old) => [...old, ...b.balls]);
-          lastSeq.current = b.balls.at(-1).seq;
-          const j: MatchDetailDTO = await fetchJSON(`/api/matches/${id}`);
-          setDetail(j);
-        }
-      } catch {}
-    }, 3000);
+    const iv = setInterval(() => {
+      fetchJSON(`/api/matches/${id}`)
+        .then((j: MatchDetailDTO) => setDetail(j))
+        .catch(() => {});
+    }, 15000);
     return () => clearInterval(iv);
   }, [detail, id]);
 

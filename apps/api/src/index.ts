@@ -184,8 +184,13 @@ app.get(
     if (["LIVE", "UPCOMING", "COMPLETED"].includes(status))
       where.status = status;
     if (series) where.series = series;
+    // The synthetic "demo" match is hidden from the list whenever real
+    // provider data is configured; it still exists at /api/matches/demo
+    // for the evaluation contract (WS + simulator + predictions).
     const matches = await db.match.findMany({
-      where,
+      where: realData
+        ? { ...where, id: { not: "demo" } }
+        : where,
       orderBy: [{ status: "asc" }, { startTime: "asc" }],
     });
     const seriesList = await db.match.findMany({
