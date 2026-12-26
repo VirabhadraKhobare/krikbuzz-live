@@ -90,3 +90,64 @@
 1. **Per-process fan-out** — sequential socket sends on one event loop. Fix: batch/frame sends, shard sockets by match, move to dedicated WS gateway processes.
 2. **Socket memory / egress** on a single box. Fix: horizontal WS gateways behind a load balancer, Redis Pub/Sub (already wired) or Redis Streams for durable transport, backpressure and connection admission.
 3. **Postgres hot `nextSeq` row** then read replicas for leaderboard. Fix: shard matches, cache leaderboard aggregates.
+
+
+---
+
+## Addendum: verified implementation notes (submission-hardening branch)
+
+The sections below reflect the code as actually implemented and verified on 2026-12-26; where they extend the summary above, the code is authoritative.
+
+### Frontend/backend communication
+- REST: the web client calls `${NEXT_PUBLIC_API_URL}/api/...` with a Bearer token from `localStorage` (`apps/web/app/lib.ts`).
+- WebSocket: derived from the same base URL (`http`→`ws`, `https`→`wss`), `/ws?matchId=<id>&since=<lastSeq>`, 1.5 s auto-reconnect, dedupe by `seq` before appending to state.
+- After every received ball the client refreshes the match detail once so CRR/RRR/summary stay consistent; a 15 s poll remains as a fallback when the socket is down.
+
+### WebSocket event flow (server)
+1. `upgrade` on `/ws` → `matchId` + `since` parsed from the query string.
+2. Socket is registered in the match's client set **and** a buffered listener **before** the replay query — nothing emitted during replay is lost.
+3. Persisted balls with `seq > since` are sent in ascending order; `since` advances with each send.
+4. Buffered live events are then drained (sorted by seq, duplicates suppressed), followed by queued non-ball events (chat/commentary).
+5. Ball events are **persisted before broadcast** (`simulateBall` writes inside a transaction, then publishes), so replay and live are always consistent.
+
+### Simulator design
+- Interval of 3000 ms on the demo match; each tick builds a delivery (weighted random: ~5.5 % wicket, ~9 % wide, boundaries etc.).
+- Sequence allocation: `Match.nextSeq` incremented and the `Ball` inserted in **one Prisma transaction** with a unique `(matchId, seq)` constraint — restarts resume from persisted state, duplicates are impossible.
+- Multi-instance: with `REDIS_URL` set, a Redis lock (`SET NX`, TTL 24 h, refreshed every 60 s) elects one simulator leader; replicas without the lock run the hub only. Without Redis every instance simulates (single-instance default).
+- Over completion triggers `scorePredictions` (fire-and-forget, never blocks the feed).
+
+### Prediction scoring logic
+- One row per (match, user, innings, over) enforced by a DB unique constraint → duplicate POST returns 409 (verified).
+- Locked server-side once any delivery of that over exists → 409 (verified).
+- After the over's 6th legal delivery: `runsBucket(total)` → exact bucket 10 pts, adjacent 3 pts, else 0 (`apps/api/src/scoring.ts`, unit-tested); `scored` flag prevents double scoring.
+
+### Authentication and authorization
+- bcrypt cost 12; JWT HS256, 7-day expiry, `sub/email/name/role` claims; verified on every protected route.
+- Roles enforced server-side only: `/simulate` requires `role === admin` (fan → 403, anonymous → 401 — both verified live).
+- **Production fail-safe:** the process exits at boot if `NODE_ENV=production` and `JWT_SECRET` is missing or < 16 chars. Development without a secret prints a warning and uses an explicitly insecure dev value.
+- All request bodies validated with zod (400 on invalid); global `express-rate-limit` (300 req/min per IP) plus the per-user chat limit (5/10 s → 429).
+
+### AI integration and fallback behavior
+- **Commentary:** after persist + broadcast, Gemini generates one line from the ball fields only; on any failure (no key, network, quota) a deterministic template from the same ball data is used. Never blocks the feed (fire-and-forget, verified design).
+- **Ask the match:** 100 % deterministic, database-grounded (`apps/api/src/ask.ts`). Answers cover top scorer, score/wickets, overs/run rate, latest ball; anything else is refused with an explicit capability statement (verified live). The LLM is not used for facts by design — no fabricated statistics are possible.
+- **Moderation:** Gemini classification (temperature 0, ALLOW/BLOCK) with a deterministic regex blocklist fallback; blocked → HTTP 422 (verified live). Failure of Gemini fails *open* for ordinary chat but the blocklist still catches severe abuse.
+- Keys live only in server env vars; no key reaches the frontend bundle or logs.
+
+### Redis scaling strategy (implemented)
+- `REDIS_URL` enables: (1) Pub/Sub fan-out of every event to other API instances (`match:*` channel), (2) simulator leader lock, (3) documented next step: shared rate-limit store. Redis unavailability degrades gracefully to in-process fan-out (warned at boot).
+
+### Trade-offs and known limitations (verified)
+| Decision | Cost accepted |
+|---|---|
+| DB-backed seq counter vs. in-memory | One hot row per match; trivial at cricket's ball rate, durable across restarts |
+| Persist-before-broadcast | A few ms added latency per ball; guarantees replay/live consistency |
+| Buffer-then-replay replay model | Small per-socket buffer during replay |
+| Deterministic Ask (no LLM math) | Limited question surface, but zero hallucinated stats |
+| Per-instance chat rate limit | Multi-instance needs a shared Redis store (documented) |
+| cricapi free tier + cache + circuit breaker | Real matches may serve stale/cached data when quota is exhausted; honest empty states shown |
+| Bonus features (push/PWA/voice) | Not implemented — declared, not hidden |
+
+### What breaks first at 100,000 fans
+1. Sequential per-process socket sends (event-loop bound) → shard sockets by match, batch frames, dedicated WS gateways.
+2. Socket memory/egress per box → horizontal WS gateways + Redis Pub/Sub (wired) or Redis Streams for durable transport, backpressure and admission control.
+3. Postgres: the hot `nextSeq` row, then leaderboard aggregation → shard by match, cache aggregates, add read replicas.
