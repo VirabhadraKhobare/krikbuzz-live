@@ -75,6 +75,18 @@ export default function MatchCenter() {
   // send ?since=<lastSeq> and the server replays every missed ball in order
   // before the live ones — so a fan who drops off never misses a delivery.
   // A slow HTTP poll stays as a safety net for the scoreboard aggregates.
+  // Aggregate refreshes are debounced: with one ball every ~3s we must NOT
+  // fetch the full detail per ball (that would be thousands of requests).
+  const detailRefresh = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scheduleDetailRefresh = useCallback(() => {
+    if (detailRefresh.current) return; // already scheduled
+    detailRefresh.current = setTimeout(() => {
+      detailRefresh.current = null;
+      fetchJSON(`/api/matches/${id}`)
+        .then((j: MatchDetailDTO) => setDetail(j))
+        .catch(() => {});
+    }, 2000);
+  }, [id]);
   useEffect(() => {
     let ws: WebSocket | null = null;
     let retry: ReturnType<typeof setTimeout> | null = null;
@@ -96,10 +108,8 @@ export default function MatchCenter() {
                 ? old
                 : [...old, msg.ball].sort((a, b) => a.seq - b.seq),
             );
-            // Refresh aggregates (CRR/RRR, summaries) right after each ball.
-            fetchJSON(`/api/matches/${id}`).then((j: MatchDetailDTO) =>
-              setDetail(j),
-            ).catch(() => {});
+            // Refresh aggregates (CRR/RRR, summaries) debounced after balls.
+            scheduleDetailRefresh();
           } else if (msg.type === "chat" && msg.message) {
             setChat((old) =>
               old.some((mm) => mm.id === msg.message.id)
@@ -107,10 +117,8 @@ export default function MatchCenter() {
                 : [...old, msg.message].slice(-50),
             );
           } else if (msg.type === "commentary" && msg.commentary) {
-            // Commentary arrives async after the ball; refetch is cheap.
-            fetchJSON(`/api/matches/${id}`).then((j: MatchDetailDTO) =>
-              setDetail(j),
-            ).catch(() => {});
+            // Commentary arrives async after the ball; refresh aggregates debounced.
+            scheduleDetailRefresh();
           }
         } catch {}
       };
@@ -122,9 +130,10 @@ export default function MatchCenter() {
     return () => {
       closed = true;
       if (retry) clearTimeout(retry);
+      if (detailRefresh.current) clearTimeout(detailRefresh.current);
       ws?.close();
     };
-  }, [id]);
+  }, [id, scheduleDetailRefresh]);
 
   // Periodic scoreboard refresh as a fallback (also covers commentary text).
   useEffect(() => {
@@ -135,7 +144,7 @@ export default function MatchCenter() {
         .catch(() => {});
     }, 15000);
     return () => clearInterval(iv);
-  }, [detail, id]);
+  }, [id, detail?.match.status]);
 
   useEffect(() => {
     const t = localStorage.getItem("krikbuzz_token");
