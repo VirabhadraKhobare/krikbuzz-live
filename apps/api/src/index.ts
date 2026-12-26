@@ -222,6 +222,17 @@ app.get(
     if (!match) return res.status(404).json({ error: "Match not found" });
     // Real provider matches: pull the full real scorecard (player names, runs,
     // wickets) into MatchPlayer/InningsSummary, throttled to once per 5 min.
+    // The live score list from match_info is passed through so innings totals
+    // populate even when the provider has no per-player card for the fixture.
+    let info: any = null;
+    if (
+      realData &&
+      matchId.startsWith("ext:") &&
+      scorecardSyncAllowed(matchId)
+    ) {
+      info = await externalScorecard(matchId.slice(4)).catch(() => null);
+      if (info) await syncMatchScorecard(matchId, undefined, info.score || []);
+    }
     if (realData && matchId.startsWith("ext:"))
       await syncMatchScorecard(matchId);
     // Real provider matches: refresh live score from the feed, throttled to
@@ -230,13 +241,10 @@ app.get(
     if (
       realData &&
       matchId.startsWith("ext:") &&
-      scorecardSyncAllowed(matchId)
+      scorecardSyncAllowed(matchId) &&
+      info
     ) {
-      const info: any = await externalScorecard(matchId.slice(4)).catch(
-        () => null,
-      );
-      if (info) {
-        const score: any[] = info.score || [];
+      const score: any[] = info.score || [];
         const byTeam = (name: string) =>
           score.find((s) =>
             s.inning?.toLowerCase().includes(name.toLowerCase().slice(0, 6)),
@@ -256,7 +264,6 @@ app.get(
             teamBOvers: sB?.o ?? match.teamBOvers,
           },
         });
-      }
     }
     const balls = await db.ball.findMany({
       where: { matchId: match.id },

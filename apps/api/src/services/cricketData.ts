@@ -159,17 +159,31 @@ export async function externalScorecard(matchId: string) {
 
 /**
  * Full scorecard with per-innings batting/bowling stats (real player names,
- * runs, balls, wickets). Endpoint: /cricketScorecard. Returns the raw data
- * array (one entry per innings) or null.
+ * runs, balls, wickets). Endpoint: /match_scorecard. The v1 API returns one
+ * of two shapes depending on the key tier:
+ *   a) { data: [ { batting: [...], bowling: [...], ... } ] }  (array of innings)
+ *   b) { data: { scorecard: [ { batting: [...], bowling: [...] } ] } } (nested)
+ * Tier (b) keys sometimes return batting/bowling as whitespace strings
+ * (scorecard not provisioned for that match) — those yield no players.
+ * Normalises both shapes to the innings array, or null when no player data
+ * exists for this match/key.
  */
 export async function externalFullScorecard(matchId: string) {
-  // NOTE: the v1 endpoint is "match_scorecard" (per official CricketData
-  // code samples). "cricketScorecard" is NOT a valid v1 endpoint name and
-  // returns "Invalid API requested".
   const j = await fetchExternal(
     `/match_scorecard?id=${encodeURIComponent(matchId)}`,
   );
-  return j?.data ?? null;
+  const d = j?.data;
+  if (Array.isArray(d) && d.length) return d;
+  const nested = d?.scorecard;
+  if (Array.isArray(nested) && nested.length) {
+    // Only keep innings that actually carry player arrays; whitespace-string
+    // batting/bowling means the provider has no card for this fixture.
+    const usable = nested.filter(
+      (i: any) => Array.isArray(i?.batting) && i.batting.length,
+    );
+    return usable.length ? usable : null;
+  }
+  return null;
 }
 
 /** Squad (players with names & roles) for both teams of a match. */

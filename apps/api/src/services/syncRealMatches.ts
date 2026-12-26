@@ -39,7 +39,7 @@ const lastScoreSync = new Map<string, number>();
 let recentMatchesDisabled = false;
 // Max squad fetches per list sync — each one costs a daily hit, and syncing
 // squads for all ~25 current matches would exhaust the free tier instantly.
-const SQUADS_PER_SYNC = 2;
+const SQUADS_PER_SYNC = Number(process.env.CRICKET_SQUADS_PER_SYNC || 4);
 
 function normFormat(m: ExternalMatch): any {
   const f = (m.format || "").toLowerCase();
@@ -54,10 +54,24 @@ async function upsertSquad(extId: string) {
   try {
     const squads = await externalSquad(extId);
     if (!Array.isArray(squads)) return;
+    const match = await db.match.findUnique({
+      where: { id: matchId },
+      select: { teamA: true, teamB: true },
+    });
+    const norm = (s: string | null | undefined) =>
+      (s || "").toLowerCase().replace(/[^a-z]/g, "");
+    // Match each squad's team name against the stored teamA/teamB names so
+    // players land on the correct side (no more "starts with A" guessing).
+    const sideFor = (teamName: string): "A" | "B" => {
+      const t = norm(teamName);
+      const a = norm(match?.teamA),
+        b = norm(match?.teamB);
+      if (a && (t.includes(a) || a.includes(t))) return "A";
+      if (b && (t.includes(b) || b.includes(t))) return "B";
+      return "A";
+    };
     for (const team of squads) {
-      const side = (team.teamName || "").toUpperCase().startsWith("A")
-        ? "A"
-        : "B";
+      const side = sideFor(team.teamName || "");
       for (const p of team.players || []) {
         if (!p?.name) continue;
         const playerId = `ext:${extId}:${side}:${p.id || p.name}`;
@@ -149,7 +163,9 @@ async function syncOnce() {
     // capped per sync, and never for matches that already have players.
     const matchId = `ext:${m.id}`;
     const known = await db.matchPlayer.count({ where: { matchId } });
-    if (!known && m.status === "LIVE" && squadBudget > 0) {
+    // Squads for every listed match missing players (LIVE first), capped per
+    // sync to stay inside the free-tier quota.
+    if (!known && squadBudget > 0) {
       squadBudget -= 1;
       void upsertSquad(m.id);
     }
@@ -209,9 +225,33 @@ async function ensurePlayer(matchId: string, name: string, team: string) {
  * scoreboard sections render real player data for ext:* matches. Defensive
  * against both batsman/batter field naming variants. Never throws.
  */
-async function syncScorecard(matchId: string, injected?: any) {
+async function syncScorecard(
+  matchId: string,
+  injected?: any,
+  injectedScores?: any[],
+) {
   const data = injected ?? (await externalFullScorecard(matchId.slice(4)));
   if (!Array.isArray(data) || !data.length) return;
+  // Team sides must be derived from the real team names: batting rows belong
+  // to whichever side (A/B) the batting team is, bowling rows to the other.
+  // (Previously every batter was hardcoded to side "A", which put team B's
+  // entire batting card on the wrong squad.)
+  const match: any = await db.match.findUnique({ where: { id: matchId } });
+  // Totals from the provider's live score list (nested shape): kept on a local
+  // variable, never on the Prisma row. Used when per-innings r/w/o is absent.
+  const scoreList: any[] = injectedScores || [];
+  const norm = (s: string | null | undefined) =>
+    (s || "").toLowerCase().replace(/[^a-z]/g, "");
+  const sideOf = (teamName: string): "A" | "B" => {
+    const t = norm(teamName);
+    if (!t) return "A";
+    const a = norm(match?.teamA),
+      b = norm(match?.teamB);
+    // prefix/suffix containment handles "India" vs "India (W)" etc.
+    if (a && (t.includes(a) || a.includes(t))) return "A";
+    if (b && (t.includes(b) || b.includes(t))) return "B";
+    return "A";
+  };
   let inningsNo = 0;
   for (const inn of data) {
     inningsNo += 1;
@@ -230,6 +270,7 @@ async function syncScorecard(matchId: string, injected?: any) {
       if (!name || typeof name !== "string") continue;
       const playerId = await ensurePlayer(matchId, name, battingTeam);
       order += 1;
+      const side = sideOf(battingTeam);
       const dtext: string =
         b.batsman?.dismissiontext ||
         b.batter?.dismissiontext ||
@@ -259,16 +300,17 @@ async function syncScorecard(matchId: string, injected?: any) {
       };
       await db.matchPlayer.upsert({
         where: { matchId_playerId: { matchId, playerId } },
-        update: stat,
-        create: { matchId, playerId, teamSide: "A", ...stat },
+        update: { ...stat, teamSide: side },
+        create: { matchId, playerId, teamSide: side, ...stat },
       });
     }
 
     // --- bowling rows: real bowler names, overs, runs, wickets ---
     for (const b of bowlingList) {
       const name: string = b.bowler?.name || b.bowler;
-      if (!name || typeof name !== "string") continue;
+      if (typeof name !== "string" || !name) continue;
       const playerId = await ensurePlayer(matchId, name, battingTeam);
+      const bowlSide: "A" | "B" = sideOf(battingTeam) === "A" ? "B" : "A";
       const ov = Number(b.bowler?.O ?? b.o ?? 0) || 0;
       const conceded = Number(b.bowler?.R ?? b.r ?? 0) || 0;
       const wkts = Number(b.bowler?.W ?? b.w ?? 0) || 0;
@@ -281,8 +323,8 @@ async function syncScorecard(matchId: string, injected?: any) {
       };
       await db.matchPlayer.upsert({
         where: { matchId_playerId: { matchId, playerId } },
-        update: stat,
-        create: { matchId, playerId, teamSide: "B", ...stat },
+        update: { ...stat, teamSide: bowlSide },
+        create: { matchId, playerId, teamSide: bowlSide, ...stat },
       });
     }
 
@@ -302,9 +344,32 @@ async function syncScorecard(matchId: string, injected?: any) {
     }).length;
     const summary = {
       battingTeam,
-      runs: inn.r != null ? Number(inn.r) : runsSum,
-      wickets: Number(inn.w ?? 0) || wicketsSum,
-      overs: Number(inn.o || 0),
+      // Nested provider shape carries totals in score[i] (matched by inning
+      // name); the array shape carries r/w/o directly on the innings.
+      runs:
+        Number(inn.r ?? 0) ||
+        (() => {
+          const s = scoreList.find((x: any) =>
+            norm(x.inning || "").includes(norm(battingTeam).slice(0, 8)),
+          );
+          return Number(s?.r ?? runsSum);
+        })(),
+      wickets:
+        Number(inn.w ?? 0) ||
+        (() => {
+          const s = scoreList.find((x: any) =>
+            norm(x.inning || "").includes(norm(battingTeam).slice(0, 8)),
+          );
+          return Number(s?.w ?? wicketsSum);
+        })(),
+      overs:
+        Number(inn.o || 0) ||
+        (() => {
+          const s = scoreList.find((x: any) =>
+            norm(x.inning || "").includes(norm(battingTeam).slice(0, 8)),
+          );
+          return Number(s?.o ?? 0);
+        })(),
     };
     await db.inningsSummary.upsert({
       where: { matchId_inningsNo: { matchId, inningsNo } },
@@ -325,14 +390,18 @@ async function syncScorecard(matchId: string, injected?: any) {
  * endpoint fails or the quota is exhausted, existing data is kept and the
  * UI falls back gracefully. Never throws.
  */
-export async function syncMatchScorecard(matchId: string, injected?: any) {
+export async function syncMatchScorecard(
+  matchId: string,
+  injected?: any,
+  injectedScores?: any[],
+) {
   if (!isExternalConfigured() && !injected) return;
   const last = scorecardSyncedAt.get(matchId) || 0;
   // Re-fetch at most once per 5 minutes per match.
   if (Date.now() - last < 5 * 60_000) return;
   scorecardSyncedAt.set(matchId, Date.now());
   try {
-    await syncScorecard(matchId, injected);
+    await syncScorecard(matchId, injected, injectedScores);
   } catch (e: any) {
     console.warn(
       `[syncRealMatches] scorecard sync failed for ${matchId}: ${e?.message || e}`,

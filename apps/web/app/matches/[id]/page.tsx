@@ -568,11 +568,13 @@ export default function MatchCenter() {
                   ) : (
                     <div className="empty big-empty">
                       <Radio size={22} />
-                      <b>No commentary yet</b>
+                      <b>No ball-by-ball feed for this match</b>
                       <span>
                         {m.status === "UPCOMING"
                           ? `Coverage begins at ${timeIST(m.startTime)}.`
-                          : "Waiting for the first delivery."}
+                          : m.id.startsWith("ext:")
+                            ? "The live provider does not stream ball-by-ball events for this fixture. The full scorecard, squads and result are on the other tabs — the demo match streams ball-by-ball in real time."
+                            : "Waiting for the first delivery."}
                       </span>
                     </div>
                   )}
