@@ -1,51 +1,96 @@
 # Krikbuzz Live
 
-A mobile-first live cricket centre with a persistent demo simulator, sequenced replayable WebSocket feed, JWT auth and roles, over predictions, leaderboard, moderated fan chat, and data-grounded match Q&A.
+A mobile-first live cricket centre: sequenced, replayable WebSocket ball feed, JWT auth with server-side roles, over predictions with a live leaderboard, rate-limited + AI-moderated fan chat, grounded "Ask the match" Q&A, and AI ball commentary — driven by an always-live demo simulator plus real CricketData.org matches.
 
 ## Requirements
+
 - Node.js 20+
-- Docker + Docker Compose
 - npm 10+
+- A PostgreSQL database (local via Docker, or a hosted Neon URL)
+- Optional: Redis (cross-instance fan-out) and a Gemini key (AI features; app works without both)
 
 ## Quick start
+
 ```bash
-cp .env.example .env
-# Change JWT_SECRET and ADMIN_PASSWORD before exposing this service.
-docker compose up -d
+cp .env.example .env      # then fill DATABASE_URL, JWT_SECRET, ADMIN_PASSWORD
 npm install
 npm run db:generate --workspace @krikbuzz/api
 npm run db:migrate --workspace @krikbuzz/api -- --name init
 npm run db:seed --workspace @krikbuzz/api
-npm run dev
+npm run dev               # API :4000, web :3000
 ```
-Open http://localhost:3000. API is at http://localhost:4000. Demo match id is `demo`; it creates a ball every three seconds. The admin credentials are `ADMIN_EMAIL` / `ADMIN_PASSWORD` from `.env` (defaults are development-only).
 
-## Environment
-See `.env.example`. `GEMINI_API_KEY` is optional. Without it, commentary uses a deterministic ball-data template, chat uses a conservative built-in blocklist, and Ask the Match uses deterministic database-backed answers. Gemini commentary is asynchronous and never blocks persistence or fan-out. Q&A deliberately does not use an LLM to calculate facts.
+Open http://localhost:3000. The demo match id is `demo`; it produces at least one ball every 3 seconds, forever.
 
-## API contract
-- `GET /api/health`
-- `POST /api/auth/signup` `{email,password,name}`; `POST /api/auth/login` `{email,password}`
+## Environment (`.env.example`)
+
+| Var                                     | Purpose                                                                                             |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `DATABASE_URL`                          | PostgreSQL connection string                                                                        |
+| `REDIS_URL`                             | optional; enables cross-instance WebSocket fan-out                                                  |
+| `JWT_SECRET`                            | token signing — set a long random value                                                             |
+| `PORT` / `WEB_ORIGIN`                   | API port / allowed web origin                                                                       |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD`        | seeds the admin account                                                                             |
+| `GEMINI_API_KEY`, `GEMINI_MODEL`        | optional AI commentary/answers; without it, deterministic local fallbacks are used                  |
+| `CRICKET_API_KEY`, `CRICKET_REFRESH_MS` | optional CricketData.org (cricapi) key for real matches; `CRICKET_SQUADS_PER_SYNC` tunes squad sync |
+
+## Test logins
+
+- **Fan** — sign up at `/` (Sign in → create account) with any email/password/name; signup always creates a `fan`.
+- **Admin** — the credentials from `ADMIN_EMAIL` / `ADMIN_PASSWORD` (defaults `admin@krikbuzz.local` / the seeded dev password; development-only). Admin unlocks `POST /api/matches/:id/simulate`.
+
+## Feature status
+
+| Feature                                                                         | Status                                         |
+| ------------------------------------------------------------------------------- | ---------------------------------------------- |
+| M1 Auth + roles (fan/admin, enforced server-side)                               | ✅ done                                        |
+| M2 Sequenced live feed + correct scoreboard (runs/wickets/legal overs/RUN rate) | ✅ done                                        |
+| M3 WebSocket fan-out < 1 s + reconnect replay in order                          | ✅ done                                        |
+| M4 Predictions: lock, one per fan/over, 10/3 scoring, live leaderboard          | ✅ done                                        |
+| M5 Chat: realtime, 5 msgs / 10 s limit, AI moderation → HTTP 422                | ✅ done                                        |
+| M6 AI: async ball commentary (never blocks feed) + grounded Ask the match       | ✅ done (deterministic fallback without a key) |
+| M7 Responsive mobile UI, loading/empty/error states, a11y basics                | ✅ done                                        |
+| G1 Multi-instance hub via Redis Pub/Sub                                         | ✅ wired (set `REDIS_URL`)                     |
+| G2 AI innings summary with 3 highlights                                         | ✅ done                                        |
+| Bonus: wicket push notifications / PWA offline / voice Ask                      | ❌ not done                                    |
+
+Real-match note: with `CRICKET_API_KEY` set, real CricketData.org matches sync into the list and detail tabs; the free provider tier does not stream per-ball events, so real matches show honest empty states on the live feed while the demo match streams fully. The demo match is hidden from the UI whenever real data is configured but stays contract-compliant at `/api/matches/demo`.
+
+## AI usage log
+
+| When       | Tool                                               | Used for                                                                                                                                                              |
+| ---------- | -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Throughout | CodeGPT (agentic coding assistant)                 | Scaffolding the monorepo, Express routes, Prisma schema, WebSocket hub with replay, simulator, prediction scoring, chat moderation/rate limit, Next.js UI             |
+| Throughout | Gemini (via `GEMINI_API_KEY`, optional at runtime) | Per-ball commentary, "Ask the match" phrasing over retrieved DB facts, chat abuse moderation. All runtime AI is grounded in stored data; facts are never LLM-computed |
+
+## API contract (exact endpoints)
+
+- `GET /api/health` → `{"status":"ok"}`
+- `POST /api/auth/signup` `{email,password,name}` · `POST /api/auth/login` `{email,password}` → `{token,user}`; Bearer token auth
 - `GET /api/matches`
-- `GET /api/matches/:id/balls?since=<seq>` returns ordered balls with `seq > since`
-- WebSocket `ws://localhost:4000/ws?matchId=demo&since=<seq>` sends `{type:"ball",matchId,ball:{seq,...}}` and asynchronous commentary updates
-- `POST /api/matches/:id/predictions` `{innings,over,bucket}` (Bearer auth)
+- `GET /api/matches/:id/balls?since=<seq>` → `{balls:[...]}` — every ball after seq, in order
+- WebSocket `/ws?matchId=<id>&since=<seq>` — every ball is JSON `{type:"ball", ...seq}` with increasing integer `seq`
+- `POST /api/matches/:id/predictions` `{innings,over,bucket}` — bucket `0-5`, `6-10`, `11+`
 - `GET /api/matches/:id/leaderboard`
-- `POST /api/matches/:id/chat` `{text}` (Bearer auth); `GET /api/matches/:id/chat`
-- `POST /api/matches/:id/ask` `{question}`
-- `POST /api/matches/:id/simulate` (admin Bearer token only)
+- `POST /api/matches/:id/chat` `{text}` (also `GET .../chat`)
+- `POST /api/matches/:id/ask` `{question}` → `{answer}`
+- `POST /api/matches/:id/simulate` — admin Bearer token only
+
+## Tests
+
+```bash
+npm run test   # contract tests + unit tests (auth, scoring, replay ordering)
+```
 
 ## Reconnect and ordering
-The browser retains its last received sequence and reconnects with `since`. The server registers the socket before querying the persisted backlog; events arriving during replay are buffered. It sends the ordered database replay first, then drains buffered live events while suppressing sequence duplicates. The database's per-match `nextSeq` counter is incremented transactionally with each ball insert, so sequence allocation is durable and monotonic.
 
-## Predictions
-A fan can create one unique prediction for each match/user/innings/over. Requests are rejected once a delivery in that over exists. After the sixth legal delivery, predictions for that over are scored: 10 for exact bucket, 3 for an adjacent bucket, 0 otherwise.
-
-## Scaling notes
-Redis Pub/Sub is wired for cross-instance event distribution. Run one simulator leader only (or add a Redis distributed lock / dedicated worker lease) when deploying multiple API replicas; otherwise each replica's local simulator would create duplicate deliveries. For 100k concurrent fans, first bottlenecks are socket memory/egress and per-process fan-out; deploy stateless WebSocket gateways, shard by match, use Redis Streams or Kafka for durable event transport, add backpressure and connection admission, and horizontally scale Postgres read replicas/cache leaderboard aggregates. Pub/Sub alone is not durable, so Postgres remains the replay source of truth.
+The browser retains its last received `seq` and reconnects with `since`. The server registers the socket, sends the ordered database replay first, then drains buffered live events while suppressing duplicate sequences. `Match.nextSeq` is incremented transactionally with each ball insert, so sequences are durable and monotonic.
 
 ## Security and production checklist
-- Signup always assigns `fan`; admin is only provisioned by seed/environment.
-- Passwords use bcrypt; tokens are signed JWTs; role checks are server-side.
-- Chat enforces 5 messages per 10 seconds per user/match and returns 422 for blocked content. For production, use a shared Redis rate-limit store and a stronger moderation provider/policy.
-- Set a strong `JWT_SECRET`, restrict `WEB_ORIGIN`, enable TLS, rotate admin credentials, and add observability/backups before public deployment.
+
+- Signup always assigns `fan`; admin is only provisioned by seed/environment. Role checks are server-side.
+- bcrypt password hashing, signed JWTs, CORS restricted via `WEB_ORIGIN`.
+- Chat rate limit is per-instance; for production use a shared Redis store.
+- Set a strong `JWT_SECRET`, enable TLS, rotate admin credentials, and add observability/backups before public deployment. `.env` files are git-ignored and were never committed.
+
+See **ARCHITECTURE.md** for the diagram, data model, trade-offs, and the "what breaks first at 100k fans" analysis.
