@@ -101,8 +101,12 @@ async function seedBalls(
       const s = overs[o][b];
       const legal = !s.extra;
       const br = s.br ?? (s.w ? 0 : s.r);
-      await db.ball.create({
-        data: {
+      // Upsert keeps the seed repeatable: re-running against a database that
+      // already has these balls (or a simulator that advanced nextSeq) is safe.
+      await db.ball.upsert({
+        where: { matchId_seq: { matchId, seq } },
+        update: {},
+        create: {
           matchId,
           seq: seq++,
           innings,
@@ -1549,20 +1553,23 @@ async function main() {
   );
 
   // ---------------- Admin user ----------------
+  // Repeatable + safe: upsert with create/update so the password and role stay
+  // in sync with ADMIN_EMAIL/ADMIN_PASSWORD on every seed run. Note: the
+  // ADMIN_PASSWORD is changed ONLY for the seeded admin account.
   const email = (
     process.env.ADMIN_EMAIL || "admin@krikbuzz.local"
   ).toLowerCase();
+  const adminPassword =
+    process.env.ADMIN_PASSWORD || "change-this-password";
+  const passwordHash = await bcrypt.hash(adminPassword, 12);
   await db.user.upsert({
     where: { email },
-    update: {},
+    update: { role: "admin", passwordHash },
     create: {
       email,
       name: "Krikbuzz Admin",
       role: "admin",
-      passwordHash: await bcrypt.hash(
-        process.env.ADMIN_PASSWORD || "change-this-password",
-        12,
-      ),
+      passwordHash,
     },
   });
   console.log("Seed complete.");

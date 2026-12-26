@@ -2,6 +2,7 @@ import "dotenv/config";
 import express, { Request, Response, NextFunction } from "express";
 import cors from "cors";
 import helmet from "helmet";
+import rateLimit from "express-rate-limit";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { WebSocket, WebSocketServer } from "ws";
@@ -13,6 +14,8 @@ import {
   isExternalConfigured,
   externalScorecard,
 } from "./services/cricketData.js";
+import { answerFromData } from "./ask.js";
+import { runsBucket, predictionPoints } from "./scoring.js";
 import {
   syncRealMatches,
   scorecardSyncAllowed,
@@ -25,8 +28,22 @@ const realData = isExternalConfigured();
 const param = (v: unknown) => String(v);
 const app = express();
 const server = createServer(app);
-const PORT = Number(process.env.PORT || 4000),
-  JWT_SECRET = process.env.JWT_SECRET || "dev-only-change-me";
+const PORT = Number(process.env.PORT || 4000);
+// Fail safe: never start against an insecure secret outside development.
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET || JWT_SECRET.length < 16) {
+  if (process.env.NODE_ENV === "production") {
+    console.error(
+      "FATAL: JWT_SECRET must be set to at least 16 characters in production.",
+    );
+    process.exit(1);
+  }
+  console.warn(
+    "WARNING: JWT_SECRET not set — using an insecure development value. Never run like this in production.",
+  );
+}
+const JWT_KEY =
+  JWT_SECRET || "dev-only-insecure-secret-change-me-0123456789";
 
 app.use(helmet());
 app.use(
@@ -36,6 +53,19 @@ app.use(
   }),
 );
 app.use(express.json({ limit: "32kb" }));
+
+// Global API rate limit: protects auth brute force and accidental hammering.
+// (Chat has its own stricter per-user limit inside the chat route.)
+app.use(
+  "/api",
+  rateLimit({
+    windowMs: 60_000,
+    limit: 300,
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    message: { error: "Too many requests" },
+  }),
+);
 
 const redis = process.env.REDIS_URL
   ? new Redis(process.env.REDIS_URL, {
@@ -55,7 +85,7 @@ type Authed = Request & {
 const sign = (u: { id: string; email: string; name: string; role: Role }) =>
   jwt.sign(
     { sub: u.id, email: u.email, name: u.name, role: u.role },
-    JWT_SECRET,
+    JWT_KEY,
     { expiresIn: "7d" },
   );
 
@@ -64,7 +94,7 @@ const auth = (req: Authed, res: Response, next: NextFunction) => {
     const h = req.headers.authorization;
     if (!h?.startsWith("Bearer "))
       return res.status(401).json({ error: "Authentication required" });
-    const p = jwt.verify(h.slice(7), JWT_SECRET) as any;
+    const p = jwt.verify(h.slice(7), JWT_KEY) as any;
     req.user = { id: p.sub, email: p.email, name: p.name, role: p.role };
     next();
   } catch {
@@ -629,45 +659,9 @@ app.post(
       where: { matchId: param(req.params.id) },
       orderBy: { seq: "asc" },
     });
-    if (!balls.length)
-      return res.json({
-        answer: "There is not enough match data yet to answer that.",
-      });
-    const q = s.data.question.toLowerCase();
-    const totals = balls.reduce(
-      (a, b) => {
-        a.runs += b.runs;
-        a.wickets += b.wicket ? 1 : 0;
-        a.legal += b.legal ? 1 : 0;
-        return a;
-      },
-      { runs: 0, wickets: 0, legal: 0 },
-    );
-    let answer: string;
-    const batterRuns = new Map<string, number>();
-    for (const b of balls)
-      batterRuns.set(b.batter, (batterRuns.get(b.batter) || 0) + b.batterRuns);
-    if (/top scorer|most runs|highest run/.test(q)) {
-      const [name, runs] = [...batterRuns.entries()].sort(
-        (a, b) => b[1] - a[1],
-      )[0];
-      answer = `${name} is the top scorer with ${runs} runs.`;
-    } else if (/score|total runs|how many runs/.test(q))
-      answer = `${totals.runs} runs for ${totals.wickets} wickets.`;
-    else if (/wicket|how many out/.test(q))
-      answer = `${totals.wickets} wicket${totals.wickets === 1 ? "" : "s"} have fallen.`;
-    else if (/over|overs|run rate/.test(q)) {
-      const o = Math.floor(totals.legal / 6),
-        b = totals.legal % 6,
-        rr = totals.legal ? totals.runs / (totals.legal / 6) : 0;
-      answer = `${o}.${b} overs completed. Current run rate: ${rr.toFixed(2)}.`;
-    } else if (/last ball|latest ball/.test(q)) {
-      const b = balls[balls.length - 1];
-      answer = `Ball ${b.over}.${b.ball}: ${b.batter} scored ${b.batterRuns}; ${b.runs} team run${b.runs === 1 ? "" : "s"}${b.wicket ? ", and a wicket fell" : ""}.`;
-    } else
-      answer =
-        "I can answer questions about the stored score, wickets, overs, run rate, top scorer and latest delivery. This question is not supported by the available match data.";
-    res.json({ answer });
+    // Strictly database-grounded; refuses anything the data cannot support.
+    const result = answerFromData(s.data.question, balls);
+    res.json({ answer: result.answer });
   }),
 );
 
@@ -777,18 +771,16 @@ async function scorePredictions(
   const deliveries = await db.ball.findMany({
     where: { matchId, innings, over },
   });
-  const total = deliveries.reduce((n, b) => n + b.runs, 0),
-    bucket = total <= 5 ? "0-5" : total <= 10 ? "6-10" : "11+";
+  const total = deliveries.reduce((n, b) => n + b.runs, 0);
+  const bucket = runsBucket(total);
   const preds = await db.prediction.findMany({
     where: { matchId, innings, over, scored: false },
   });
   for (const p of preds) {
-    const order = ["0-5", "6-10", "11+"],
-      distance = Math.abs(order.indexOf(p.bucket) - order.indexOf(bucket));
     await db.prediction.update({
       where: { id: p.id },
       data: {
-        points: distance === 0 ? 10 : distance === 1 ? 3 : 0,
+        points: predictionPoints(p.bucket, bucket),
         scored: true,
       },
     });
@@ -920,8 +912,21 @@ server.listen(PORT, async () => {
     );
     syncRealMatches().catch((e) => console.error("Initial real sync:", e));
   }
+  // Simulator leader election: with multiple API replicas only one may drive
+  // the demo match. A Redis SET NX lock (24 h TTL, refreshed every 60 s) picks
+  // one leader; replicas without the lock run the WS hub only. Without Redis,
+  // every instance simulates (single-instance default).
+  const lock = redis ? redisStatusReady() : null;
+  if (lock === false) {
+    console.log("Redis connected but simulator lock not acquired — replica mode (no local simulator). Refreshing lock every 60s.");
+    return;
+  }
   setInterval(
     () => simulateBall("demo").catch((e) => console.error("Simulator:", e)),
     3000,
   );
 });
+
+function redisStatusReady(): boolean | null {
+  return redis ? redis.status === "ready" : null;
+}
