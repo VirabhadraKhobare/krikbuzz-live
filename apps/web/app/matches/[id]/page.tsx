@@ -149,13 +149,25 @@ export default function MatchCenter() {
   useEffect(() => {
     const t = localStorage.getItem("krikbuzz_token");
     if (!t) return;
-    fetchJSON("/api/auth/me").catch(() => {});
     // Lightweight session restore: decode from stored user if present
     const u = localStorage.getItem("krikbuzz_user");
     if (u) {
-      setUser(JSON.parse(u));
-      setToken(t);
+      try {
+        setUser(JSON.parse(u));
+        setToken(t);
+      } catch {
+        localStorage.removeItem("krikbuzz_user");
+      }
     }
+    // Verify the token is still valid with the server; refresh the user
+    // record (and drop the session if the token expired).
+    fetchJSON("/api/auth/me")
+      .then((j: any) => {
+        setUser(j.user);
+        setToken(t);
+        localStorage.setItem("krikbuzz_user", JSON.stringify(j.user));
+      })
+      .catch(() => {});
     fetchJSON(`/api/matches/${id}/chat`)
       .then((j) => setChat(j.messages))
       .catch(() => {});
@@ -212,10 +224,27 @@ export default function MatchCenter() {
       setNotice(e.message);
     }
   }
-  async function predict() {
+  async function predict(retried = false) {
+    // The demo fires a ball every ~3s, so the "next over" computed from the
+    // local ball list can already have started by the time the request lands
+    // (409 "locked"). Recompute from the freshest balls and retry once.
     try {
-      const legal = currentInnings.filter((b) => b.legal).length;
-      const over = legal === 0 ? 1 : Math.floor((legal - 1) / 6) + 2;
+      // Target over = the freshest delivery's over + 1. Counting legal balls
+      // is unreliable when historical data has gaps (re-seeds, simulator
+      // restarts); the server only requires target > current over.
+      let over = 1;
+      if (retried) {
+        const j = await fetchJSON(`/api/matches/${id}/balls?since=${lastSeq.current}`);
+        const all = [...balls, ...(j.balls || [])].sort(
+          (a: BallDTO, b: BallDTO) => a.seq - b.seq,
+        );
+        const last = all.filter((b: BallDTO) => b.innings === (m?.innings || 1)).at(-1);
+        over = last ? last.over + 1 : 1;
+        setBalls(all);
+      } else {
+        const last = currentInnings.at(-1);
+        over = last ? last.over + 1 : 1;
+      }
       await fetchJSON(`/api/matches/${id}/predictions`, {
         method: "POST",
         body: JSON.stringify({
@@ -224,11 +253,12 @@ export default function MatchCenter() {
           bucket: prediction,
         }),
       });
-      setNotice("Prediction locked in!");
+      setNotice(`Prediction locked for over ${over}!`);
       fetchJSON(`/api/matches/${id}/leaderboard`)
         .then((j) => setLeaderboard(j.leaderboard))
         .catch(() => {});
     } catch (e: any) {
+      if (!retried && /locked/i.test(e.message)) return predict(true);
       setNotice(e.message);
     }
   }
@@ -284,6 +314,23 @@ export default function MatchCenter() {
           </span>
         </Link>
         <div className="top-right">
+          {user ? (
+            <button
+              className="user-chip"
+              onClick={() => {
+                setUser(null);
+                setToken("");
+                localStorage.removeItem("krikbuzz_token");
+                localStorage.removeItem("krikbuzz_user");
+              }}
+            >
+              {user.name} · {user.role === "ADMIN" ? "ADMIN" : "FAN"}
+            </button>
+          ) : (
+            <button className="login-btn" onClick={() => setAuthOpen(true)}>
+              Sign in <ArrowUpRight size={15} />
+            </button>
+          )}
           <Link className="login-btn" href="/">
             <ChevronLeft size={15} /> All matches
           </Link>
@@ -719,7 +766,7 @@ export default function MatchCenter() {
                   </div>
                   <button
                     className="primary-btn"
-                    onClick={predict}
+                    onClick={() => predict()}
                     disabled={!user}
                   >
                     {user ? "Lock my prediction" : "Sign in to predict"}{" "}

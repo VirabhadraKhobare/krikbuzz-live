@@ -85,6 +85,9 @@ export default function Home() {
       setToken(j.token);
       setUser(j.user);
       localStorage.setItem("krikbuzz_token", j.token);
+      // The match centre restores the session from this stored user — without
+      // it, predictions and chat stay disabled after navigating to a match.
+      localStorage.setItem("krikbuzz_user", JSON.stringify(j.user));
       setAuthOpen(false);
     } catch (e: any) {
       setAuthError(e.message);
@@ -111,6 +114,7 @@ export default function Home() {
                 setUser(null);
                 setToken("");
                 localStorage.removeItem("krikbuzz_token");
+                localStorage.removeItem("krikbuzz_user");
               }}
             >
               {user.name.slice(0, 1).toUpperCase()} <span>{user.name}</span>

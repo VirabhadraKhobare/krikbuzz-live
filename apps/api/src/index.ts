@@ -560,13 +560,15 @@ const chatRate = new Map<string, number[]>();
 const abusive =
   /(\bn[i1]gg[ae]r\b|\bfagg?ot\b|\bkill yourself\b|\bkys\b|\bchutiya\b|\bmadarchod\b|\bbhenchod\b)/i;
 
+const GEMINI_DEFAULT_MODEL = "gemini-flash-latest"; // gemini-2.0-flash was retired by Google (404s)
+
 async function moderate(text: string) {
   if (abusive.test(text)) return false;
   const key = process.env.GEMINI_API_KEY;
   if (!key) return true;
   try {
     const r = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${process.env.GEMINI_MODEL || "gemini-2.0-flash"}:generateContent?key=${key}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${process.env.GEMINI_MODEL || GEMINI_DEFAULT_MODEL}:generateContent?key=${key}`,
       {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -585,10 +587,12 @@ async function moderate(text: string) {
       },
     );
     const j: any = await r.json();
-    return (j.candidates?.[0]?.content?.parts?.[0]?.text || "BLOCK")
-      .trim()
-      .toUpperCase()
-      .startsWith("ALLOW");
+    // Fail OPEN when the model is unavailable/renamed (no candidates): a
+    // moderation outage must not block every fan's chat. The regex filter and
+    // rate limit above still apply.
+    const verdict = j.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!verdict) return true;
+    return verdict.trim().toUpperCase().startsWith("ALLOW");
   } catch {
     return true;
   }
@@ -693,8 +697,12 @@ async function simulateBall(matchId = "demo") {
     where: { matchId },
     orderBy: { seq: "desc" },
   });
+  // Derive the position from the most recent delivery, not from a count of
+  // legal balls: after re-seeds/restarts the historical log can have gaps,
+  // which would make the computed over regress below balls already played
+  // (predictions for the "current" over would then be permanently locked).
   const legalCount = prior
-    ? await db.ball.count({ where: { matchId, legal: true } })
+    ? (prior.over - 1) * 6 + prior.ball - (prior.legal ? 0 : 1)
     : 0;
   const over = Math.floor(legalCount / 6) + 1,
     ball = (legalCount % 6) + 1;
@@ -792,7 +800,7 @@ async function createCommentary(b: any) {
   if (process.env.GEMINI_API_KEY) {
     try {
       const r = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${process.env.GEMINI_MODEL || "gemini-2.0-flash"}:generateContent?key=${process.env.GEMINI_API_KEY}`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${process.env.GEMINI_MODEL || GEMINI_DEFAULT_MODEL}:generateContent?key=${process.env.GEMINI_API_KEY}`,
         {
           method: "POST",
           headers: { "content-type": "application/json" },
