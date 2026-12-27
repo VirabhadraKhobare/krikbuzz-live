@@ -11,6 +11,7 @@
     "dev:api": "npm --workspace @krikbuzz/api run dev",
     "dev:web": "npm --workspace @krikbuzz/web run dev",
     "build": "npm run build --workspace @krikbuzz/api && npm run build --workspace @krikbuzz/web",
+    "start": "npm run start --workspace @krikbuzz/api",
     "test": "npm run test --workspace @krikbuzz/api",
     "typecheck": "tsc --noEmit -p apps/api/tsconfig.json",
     "lint": "npm run lint --workspace @krikbuzz/web",

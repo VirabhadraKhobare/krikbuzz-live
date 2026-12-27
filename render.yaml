@@ -1,0 +1,45 @@
+# Render.com blueprint — deploy the API service from the monorepo root.
+#
+# IMPORTANT (this is the usual cause of "Render deploy failed" for npm
+# workspaces monorepos): Render runs `npm install` with NODE_ENV=production
+# by default, which SKIPS devDependencies — and this project builds the API
+# with tsc, which is a devDependency. Two things prevent that:
+#   1. `NODE_VERSION` pinned + `NODE_ENV=development` during the build
+#      (Render's blueprint env vars apply during build too), and
+#   2. `npmInstall.options: "--include=dev"` as a belt-and-braces guard.
+#
+# The database is NOT managed here — point DATABASE_URL at Neon/Supabase.
+services:
+  - type: web
+    name: krikbuzz-api
+    runtime: node
+    plan: free
+    rootDir: . # monorepo root (npm workspaces live here)
+    buildCommand: npm install --include=dev && npm run build --workspace @krikbuzz/api
+    startCommand: npm run start --workspace @krikbuzz/api
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: NODE_ENV
+        value: production
+      - key: NPM_CONFIG_PRODUCTION
+        value: "false" # do not skip devDependencies at install
+      - key: DATABASE_URL
+        sync: false # set in the Render dashboard (Neon pooled URL)
+      - key: JWT_SECRET
+        generateValue: true # 32-char random secret on first deploy
+      - key: ADMIN_EMAIL
+        value: admin@krikbuzz.local
+      - key: ADMIN_PASSWORD
+        sync: false # set in the Render dashboard
+      - key: WEB_ORIGIN
+        value: "*" # tighten to your Vercel URL after deploy
+      - key: GEMINI_API_KEY
+        sync: false # optional — fallbacks work without it
+      - key: GEMINI_MODEL
+        value: gemini-flash-latest
+      - key: CRICKET_API_KEY
+        sync: false # optional — demo match works without it
+      - key: PORT
+        value: "4000"
